@@ -1,6 +1,7 @@
 import React, {
   createContext as createReactContext,
   useState,
+  useEffect,
   useContext,
   useCallback,
   useMemo,
@@ -51,6 +52,7 @@ export interface ProviderProps {
 // Each store contains differently typed references. Values are erased only here,
 // and restored at the public boundary associated with the same reference.
 type Ref = { label?: string }
+type SelectorRef = Ref & { readonly [selectorType]: true }
 type AtomMeta = { kind: 'atom'; initialState: unknown }
 type SelectorMeta = {
   kind: 'selector'
@@ -61,6 +63,8 @@ type SelectorMeta = {
 type Meta = AtomMeta | SelectorMeta
 type Input = { atomRef: Ref; arg: unknown; value: unknown }
 type Memo = { value: unknown; inputs: Input[] }
+type Result = Memo | { error: unknown; inputs: Input[] }
+type Read = (ref: Ref, arg: unknown) => Result
 type CommonState = {
   listeners: Set<() => void>
   parents: Set<Ref>
@@ -106,27 +110,39 @@ function withGetter<T>(get: Getter, fn: () => T): T {
 }
 
 function evaluateSelectorFn(
-  atomStates: AtomStates,
+  read: Read,
   atom: SelectorState,
   arg: unknown,
-): Memo {
+): Result {
   const inputs: Input[] = []
   const seen = new Map<Ref, Set<unknown>>()
-  const get: Getter = (parentAtomRef, arg) => {
-    const value = getSnapshot(atomStates, parentAtomRef, arg)
-    let args = seen.get(parentAtomRef)
+  function record(input: Input) {
+    let args = seen.get(input.atomRef)
     if (!args) {
       args = new Set()
-      seen.set(parentAtomRef, args)
+      seen.set(input.atomRef, args)
     }
-    if (!args.has(arg)) {
-      args.add(arg)
-      inputs.push({ atomRef: parentAtomRef, arg, value })
+    if (!args.has(input.arg)) {
+      args.add(input.arg)
+      inputs.push(input)
     }
-    return value
   }
-  const value = withGetter(get, () => atom.selectorFn(arg))
-  return { value, inputs }
+  const get: Getter = (atomRef, arg) => {
+    const result = read(atomRef, arg)
+    if ('error' in result) {
+      // A caller that catches the error depends on the reads before the throw.
+      result.inputs.forEach(record)
+      throw result.error
+    }
+    record({ atomRef, arg, value: result.value })
+    return result.value
+  }
+  try {
+    const value = withGetter(get, () => atom.selectorFn(arg))
+    return { value, inputs }
+  } catch (error) {
+    return { error, inputs }
+  }
 }
 
 export function createContext() {
@@ -253,18 +269,44 @@ function getSnapshot(
   atomRef: Ref,
   arg?: unknown,
 ): unknown {
-  const atom = getAtom(atomStates, atomRef)
-  if (atom.kind === 'atom') return atom.state
-  const memo = atom.memo.get(arg)
-  if (memo && !isDirty(atomStates, memo.inputs)) {
-    connectParents(atomStates, atomRef, atom)
-    return memo.value
+  // Share validation across branches, but never across independent store reads.
+  const checked = new Map<Ref, Map<unknown, Result>>()
+  const read: Read = (ref, key) => {
+    let entries = checked.get(ref)
+    if (!entries) {
+      entries = new Map()
+      checked.set(ref, entries)
+    }
+    const cached = entries.get(key)
+    if (cached) return cached
+    const atom = getAtom(atomStates, ref)
+    const result =
+      atom.kind === 'atom'
+        ? { value: atom.state, inputs: [] }
+        : readSelector(atomStates, ref, atom, key, read)
+    entries.set(key, result)
+    return result
   }
-  const next = evaluateSelectorFn(atomStates, atom, arg)
+  const result = read(atomRef, arg)
+  if ('error' in result) throw result.error
+  return result.value
+}
+
+function readSelector(
+  atomStates: AtomStates,
+  atomRef: Ref,
+  atom: SelectorState,
+  arg: unknown,
+  read: Read,
+): Result {
+  const memo = atom.memo.get(arg)
+  if (memo && !isDirty(read, memo.inputs)) return memo
+  const next = evaluateSelectorFn(read, atom, arg)
+  if ('error' in next) return next
   if (memo && atom.equal(memo.value, next.value)) next.value = memo.value
   atom.memo.set(arg, next)
   connectParents(atomStates, atomRef, atom)
-  return next.value
+  return next
 }
 
 // Only subscribed selectors and their dependencies are retained strongly.
@@ -288,6 +330,7 @@ function connectParents(
     atomStates.set(atomRef, atom)
     for (const parentRef of parents) {
       const parent = getAtom(atomStates, parentRef)
+      if (parent.children.has(atomRef)) continue
       parent.children.add(atomRef)
       if (parent.kind === 'selector')
         connectParents(atomStates, parentRef, parent)
@@ -295,31 +338,65 @@ function connectParents(
   }
 }
 
-function isDirty(atomStates: AtomStates, inputs: Input[]) {
-  return inputs.some(
-    (input) =>
-      !Object.is(
-        getSnapshot(atomStates, input.atomRef, input.arg),
-        input.value,
-      ),
-  )
+function isDirty(read: Read, inputs: Input[]) {
+  return inputs.some((input) => {
+    const result = read(input.atomRef, input.arg)
+    return 'error' in result || !Object.is(result.value, input.value)
+  })
 }
 
-function notify(atomStates: AtomStates, atomRef: Ref) {
+function notify(
+  atomStates: AtomStates,
+  atomRef: Ref,
+  visited = new Set<Ref>(),
+) {
+  if (visited.has(atomRef)) return
+  visited.add(atomRef)
   const atom = getAtom(atomStates, atomRef)
   atom.listeners.forEach((listener) => listener())
   // Snapshot the edges because listener reads may reconnect children during notification.
   // oxlint-disable-next-line unicorn/no-useless-spread
-  for (const childRef of [...atom.children]) notify(atomStates, childRef)
+  for (const childRef of [...atom.children])
+    notify(atomStates, childRef, visited)
 }
 
-function subscribe(atomStates: AtomStates, atomRef: Ref, fn: () => void) {
-  const atom = getAtom(atomStates, atomRef)
+function subscribe(
+  atomStates: AtomStates,
+  atomRef: SelectorRef,
+  fn: () => void,
+) {
+  const atom = getAtom(atomStates, atomRef) as SelectorState
   atom.listeners.add(fn)
-  getSnapshot(atomStates, atomRef)
+  connectParents(atomStates, atomRef, atom)
   return function unsubscribe() {
     atom.listeners.delete(fn)
     dispose(atomStates, atomRef)
+  }
+}
+
+// Keep React's subscription stable. Attach the next selector before releasing
+// the previous one so shared nonpersistent dependencies survive the handoff.
+function createSubscription() {
+  let listen: (fn: () => void) => () => void
+  let listener: (() => void) | undefined
+  let unsubscribe: () => void
+  return {
+    select(states: AtomStates, ref: SelectorRef) {
+      listen = (fn) => subscribe(states, ref, fn)
+      if (listener) {
+        const previous = unsubscribe
+        unsubscribe = listen(listener)
+        previous()
+      }
+    },
+    subscribe(fn: () => void) {
+      listener = fn
+      unsubscribe = listen(fn)
+      return () => {
+        listener = undefined
+        unsubscribe()
+      }
+    },
   }
 }
 
@@ -349,26 +426,33 @@ function createUseSelector(KinfolkContext: KinfolkContext) {
     const { label, equal } = hasDeps ? options : (depsOrOptions ?? options)
     const { atomStates, serverAtomStates } = useContextState(KinfolkContext)
     const isRef = atomMetas.has(selectorFnOrRef)
-    const selectorFn = useMemo(
-      () => selectorFnOrRef,
-      // References track identity. Without dependencies, callbacks refresh every render.
+    const callback = useMemo(
+      () => (isRef || !deps ? undefined : selectorFnOrRef),
       // oxlint-disable-next-line react-hooks/exhaustive-deps
-      isRef ? [selectorFnOrRef] : (deps ?? [{}]),
+      [isRef, deps !== undefined, ...(deps ?? [])],
     )
+    const selectorFn = callback ?? selectorFnOrRef
     const atomRef = useMemo(
       () => selector(selectorFn, { label, equal, persist: false }),
       [selectorFn, label, equal],
     )
-    const { subscribe_, getSnapshot_, getServerSnapshot_ } = useMemo(
+    const [subscription] = useState(createSubscription)
+    useEffect(() => {
+      subscription.select(atomStates, atomRef)
+    }, [subscription, atomStates, atomRef])
+    const { getSnapshot_, getServerSnapshot_ } = useMemo(
       () => ({
-        subscribe_: (cb: () => void) => subscribe(atomStates, atomRef, cb),
         getSnapshot_: () => getSnapshot(atomStates, atomRef) as ReturnType<F>,
         getServerSnapshot_: () =>
           getSnapshot(serverAtomStates, atomRef) as ReturnType<F>,
       }),
       [atomStates, serverAtomStates, atomRef],
     )
-    return useSyncExternalStore(subscribe_, getSnapshot_, getServerSnapshot_)
+    return useSyncExternalStore(
+      subscription.subscribe,
+      getSnapshot_,
+      getServerSnapshot_,
+    )
   }
 }
 
