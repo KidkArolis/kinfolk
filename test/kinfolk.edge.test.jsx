@@ -304,3 +304,86 @@ test('debug retains duplicate falsy and array values', () => {
   expect(store.debug().array).toEqual([[1], [2], [3]])
   expect(store.get(values[2])).toEqual([1])
 })
+
+test('inline callbacks keep nonpersistent results through subscription changes', () => {
+  const store = createStore()
+  const time = atom(1)
+  const date = selector(() => new Date(time()), { persist: false })
+  const hook = renderHook(() => useSelector(() => date()), {
+    wrapper: ({ children }) => <Provider store={store}>{children}</Provider>,
+  })
+  const initial = hook.result.current
+  hook.rerender()
+  expect(hook.result.current).toBe(initial)
+  act(() => store.set(time, 2))
+  expect(hook.result.current.getTime()).toBe(2)
+  hook.unmount()
+  expect(store.get(date)).not.toBe(hook.result.current)
+})
+
+test('switching between callbacks and references refreshes the subscription', () => {
+  const store = createStore()
+  const a = atom(1)
+  const b = atom(2)
+  const hook = renderHook(
+    (direct) => useSelector(direct ? b : () => a() + b(), [b]),
+    {
+      wrapper: ({ children }) => <Provider store={store}>{children}</Provider>,
+    },
+  )
+  expect(hook.result.current).toBe(3)
+  hook.rerender(true)
+  expect(hook.result.current).toBe(2)
+  act(() => store.set(a, 5))
+  expect(hook.result.current).toBe(2)
+  hook.rerender(false)
+  expect(hook.result.current).toBe(7)
+})
+
+test('caught selector errors track inputs through failure and recovery', () => {
+  const store = createStore()
+  const count = atom(0)
+  const positive = selector(() => {
+    if (!count()) throw new Error('empty')
+    return count()
+  })
+  const safe = selector(() => {
+    try {
+      return positive()
+    } catch {
+      return -1
+    }
+  })
+  const hook = renderHook(() => useSelector(safe), {
+    wrapper: ({ children }) => <Provider store={store}>{children}</Provider>,
+  })
+  expect(hook.result.current).toBe(-1)
+  for (const value of [1, 0, 2]) {
+    act(() => store.set(count, value))
+    expect(hook.result.current).toBe(value || -1)
+    expect(store.get(safe)).toBe(value || -1)
+  }
+})
+
+test('shared branches notify a subscriber once per update and reconnect', () => {
+  const store = createStore()
+  const source = atom(1)
+  const left = selector(() => source() + 1)
+  const right = selector(() => source() * 2)
+  const total = selector(() => left() + right())
+  const wrapper = ({ children }) => (
+    <Provider store={store}>{children}</Provider>
+  )
+  for (const value of [2, 3]) {
+    const hook = renderHook(() => useSelector(total), { wrapper })
+    const notified = vi.fn()
+    const listeners = store.atomStates.get(total).listeners
+    listeners.add(notified)
+    act(() => store.set(source, value))
+    expect(hook.result.current).toBe(value * 3 + 1)
+    expect(notified).toHaveBeenCalledTimes(1)
+    listeners.delete(notified)
+    hook.unmount()
+    expect(store.atomStates.get(source).children.size).toBe(0)
+  }
+})

@@ -1,3 +1,10 @@
+# Unreleased
+
+- Prevent render loops when inline callbacks read nonpersistent selectors.
+- Refresh subscriptions when switching between a callback and a direct reference.
+- Track dependencies when a selector catches an error from another selector.
+- Avoid repeated validation and notifications when selectors share dependencies.
+
 # 0.8.1
 
 - Fix TypeScript support for using actionless reducer dispatchers as event handlers.
